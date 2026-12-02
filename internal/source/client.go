@@ -83,72 +83,100 @@ func (c *Client) run(ctx context.Context, events chan<- wikievent.Event, errc ch
 	defer close(errc)
 
 	b := backoff{base: c.base, max: c.max}
-
-	for {
-		if err := ctx.Err(); err != nil {
-			return
-		}
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.URL, nil)
-		if err != nil {
-			// A bad URL will never fix itself: permanent, no retry.
-			emit(ctx, errc, fmt.Errorf("source: request: %w", err))
-			return
-		}
-		req.Header.Set("Accept", "text/event-stream")
-		if last := c.LastEventID(); last != "" {
-			req.Header.Set("Last-Event-ID", last) // R2: resume where we left off
-		}
-
-		resp, err := c.HTTP.Do(req)
-		if err != nil {
-			if ctx.Err() != nil {
-				return // cancellation masquerades as a transport error
-			}
-			emit(ctx, errc, fmt.Errorf("source: connect: %w", err))
-			if !sleepCtx(ctx, b.next()) {
-				return
-			}
-			continue
-		}
-		if resp.StatusCode != http.StatusOK {
-			_ = resp.Body.Close()
-			emit(ctx, errc, fmt.Errorf("source: http %s", resp.Status))
-			if !sleepCtx(ctx, b.next()) {
-				return
-			}
-			continue
-		}
-
-		// A healthy connection resets the backoff: drops after a long lived
-		// stream start from scratch, not from a grown exponent.
-		b.reset()
-
-		// Unblock the blocked read when ctx is cancelled: closing the body
-		// makes the scanner fail, and the loop exits via ctx.Err() below.
-		watchDone := make(chan struct{})
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = resp.Body.Close()
-			case <-watchDone:
-			}
-		}()
-
-		readErr := c.readStream(ctx, resp.Body, events)
-		close(watchDone)
-		_ = resp.Body.Close()
-		if ctx.Err() != nil {
-			return
-		}
-		if readErr != nil {
-			emit(ctx, errc, fmt.Errorf("source: stream: %w", readErr))
-		}
-		// Clean EOF or error: the stream dropped us — reconnect with resume.
-		if !sleepCtx(ctx, b.next()) {
-			return
-		}
+	for c.attempt(ctx, &b, events, errc) {
 	}
+}
+
+// attempt performs one connect-and-stream cycle; false ends the loop.
+func (c *Client) attempt(
+	ctx context.Context, b *backoff, events chan<- wikievent.Event, errc chan<- error,
+) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	req, err := c.request(ctx)
+	if err != nil {
+		// A bad URL will never fix itself: permanent, no retry.
+		emit(ctx, errc, err)
+		return false
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false // cancellation masquerades as a transport error
+		}
+		return c.reconnect(ctx, b, errc, fmt.Errorf("source: connect: %w", err))
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return c.reconnect(ctx, b, errc, fmt.Errorf("source: http %s", resp.Status))
+	}
+
+	// A healthy connection resets the backoff: drops after a long lived
+	// stream start from scratch, not from a grown exponent.
+	b.reset()
+
+	readErr := c.readOnce(ctx, resp, events)
+	if ctx.Err() != nil {
+		return false
+	}
+	if readErr != nil {
+		emit(ctx, errc, fmt.Errorf("source: stream: %w", readErr))
+	}
+	// Clean EOF or error: the stream dropped us — reconnect with resume.
+	return c.reconnect(ctx, b, errc, nil)
+}
+
+// reconnect reports err (when there is one) and waits for the next backoff
+// step; false means ctx is done.
+func (c *Client) reconnect(ctx context.Context, b *backoff, errc chan<- error, err error) bool {
+	if err != nil {
+		emit(ctx, errc, err)
+	}
+	return sleepCtx(ctx, b.next())
+}
+
+// readOnce streams one live connection to completion, closing the body. The
+// returned error is worth reporting; a ctx cancellation is not.
+func (c *Client) readOnce(ctx context.Context, resp *http.Response, events chan<- wikievent.Event) error {
+	stopWatch := watchCancel(ctx, resp.Body)
+	readErr := c.readStream(ctx, resp.Body, events)
+	stopWatch()
+	_ = resp.Body.Close()
+	return readErr
+}
+
+// fail reports err and waits for the next attempt; false means ctx is done.
+func fail(ctx context.Context, b *backoff, errc chan<- error, err error) bool {
+	emit(ctx, errc, err)
+	return sleepCtx(ctx, b.next())
+}
+
+// request builds the SSE request, resuming from the last delivered event id.
+func (c *Client) request(ctx context.Context) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.URL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("source: request: %w", err)
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	if last := c.LastEventID(); last != "" {
+		req.Header.Set("Last-Event-ID", last) // R2: resume where we left off
+	}
+	return req, nil
+}
+
+// watchCancel closes body when ctx is cancelled, so a blocked read fails and
+// the loop exits via ctx.Err(); the returned func stops the watcher.
+func watchCancel(ctx context.Context, body io.Closer) func() {
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = body.Close()
+		case <-done:
+		}
+	}()
+	return func() { close(done) }
 }
 
 // readStream parses SSE frames until EOF, an error, or a delivery that ctx
